@@ -3,9 +3,33 @@ pragma solidity ^0.8.20;
 
 import {Test} from "forge-std/Test.sol";
 import {vUSD} from "../src/vUSD.sol";
+import "openzeppelin-contracts/contracts/token/ERC20/ERC20.sol";
+
+contract MockERC20 is ERC20 {
+    constructor(string memory name_, string memory symbol_) ERC20(name_, symbol_) {}
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+}
+
+contract FailingERC20 is ERC20 {
+    constructor() ERC20("FailToken", "FAIL") {}
+
+    // Allow minting for tests
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+
+    // Override transferFrom to always fail
+    function transferFrom(address, address, uint256) public pure override returns (bool) {
+        return false; // always fail
+    }
+}
 
 contract vUSDTest is Test {
     vUSD public token;
+    MockERC20 public dai;
 
     address owner = address(this); // test contract deploys vUSD
     address alice = address(0xA11CE);
@@ -13,6 +37,12 @@ contract vUSDTest is Test {
 
     function setUp() public {
         token = new vUSD();
+
+        // Deploy mock ERC20 collateral
+        dai = new MockERC20("DAI", "DAI");
+
+        // Give alice some DAI
+        dai.mint(alice, 1_000_000e18); // 1 million DAI with 18 decimals
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -21,7 +51,6 @@ contract vUSDTest is Test {
 
     function testOwnerCanMint() public {
         token.mint(alice, 1_000_000); // 1 vUSD (6 decimals)
-
         assertEq(token.balanceOf(alice), 1_000_000);
         assertEq(token.totalSupply(), 1_000_000);
     }
@@ -38,33 +67,27 @@ contract vUSDTest is Test {
 
     function testOwnerCanBurn() public {
         token.mint(alice, 1_000_000);
-
         token.burn(alice, 400_000);
-
         assertEq(token.balanceOf(alice), 600_000);
         assertEq(token.totalSupply(), 600_000);
     }
 
     function testNonOwnerCannotBurn() public {
         token.mint(alice, 1_000_000);
-
         vm.prank(alice);
         vm.expectRevert();
         token.burn(alice, 100_000);
     }
 
     /*//////////////////////////////////////////////////////////////
-                         COLLATERAL RATIO
+                         COLLATERAL CONFIG
     //////////////////////////////////////////////////////////////*/
 
     function testOwnerCanSetCollateralRatio() public {
         uint256 newRatio = 1.5e18;
-
         vm.expectEmit(true, false, false, true);
-        emit vUSD.CollateralRatioUpdated(0, newRatio); // old = 0 for first set
-
+        emit vUSD.CollateralRatioUpdated(0, newRatio);
         token.setCollateralRatio(newRatio);
-
         assertEq(token.collateralRatio(), newRatio);
     }
 
@@ -85,12 +108,9 @@ contract vUSDTest is Test {
 
     function testOwnerCanSetCollateralPrice() public {
         uint256 price = 2e18;
-
         vm.expectEmit(true, false, false, true);
-        emit vUSD.CollateralPriceUpdated(address(bob), 0, price); // old = 0 for first set
-
+        emit vUSD.CollateralPriceUpdated(address(bob), 0, price);
         token.setCollateralPrice(address(bob), price);
-
         assertEq(token.collateralPrice(address(bob)), price);
     }
 
@@ -111,10 +131,8 @@ contract vUSDTest is Test {
 
     function testOwnerCanSetAllowedCollateral() public {
         vm.expectEmit(true, false, false, true);
-        emit vUSD.AllowedCollateralUpdated(address(bob), false, true); // old = false
-
+        emit vUSD.AllowedCollateralUpdated(address(bob), false, true);
         token.setAllowedCollateral(address(bob), true);
-
         assertTrue(token.isAllowedCollateral(address(bob)));
     }
 
@@ -122,5 +140,80 @@ contract vUSDTest is Test {
         vm.prank(alice);
         vm.expectRevert();
         token.setAllowedCollateral(address(bob), true);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                          LOCK COLLATERAL
+    //////////////////////////////////////////////////////////////*/
+
+    function testLockCollateralSuccess() public {
+        // Set up protocol config
+        token.setAllowedCollateral(address(dai), true);
+        token.setCollateralPrice(address(dai), 1e18); // $1 per token
+        token.setCollateralRatio(2e18); // 2:1 ratio
+
+        uint256 depositAmount = 500e18; // 500 DAI
+
+        // Alice approves the vUSD contract
+        vm.startPrank(alice);
+        dai.approve(address(token), depositAmount);
+
+        // Expect events
+        vm.expectEmit(true, true, false, true);
+        emit vUSD.CollateralLocked(alice, address(dai), depositAmount);
+
+        uint256 collateralValue = (depositAmount * 1e18) / 1e18;
+        uint256 maxMintable = (collateralValue * 1e18) / 2e18;
+
+        vm.expectEmit(true, false, false, true);
+        emit vUSD.vUSDMinted(alice, maxMintable);
+
+        // Lock collateral and mint
+        token.lockCollateral(address(dai), depositAmount);
+        vm.stopPrank();
+
+        // Check balances
+        assertEq(token.collateralBalances(alice, address(dai)), depositAmount);
+        assertEq(token.debt(alice), maxMintable);
+        assertEq(token.balanceOf(alice), maxMintable);
+
+        // Check contract received collateral
+        assertEq(dai.balanceOf(address(token)), depositAmount);
+    }
+
+    function testLockCollateralFailsForZeroAmount() public {
+        token.setAllowedCollateral(address(dai), true);
+        vm.startPrank(alice);
+        vm.expectRevert(abi.encodeWithSelector(vUSD.InvalidAmount.selector, 0));
+        token.lockCollateral(address(dai), 0);
+        vm.stopPrank();
+    }
+
+    function testLockCollateralFailsForUnallowedAsset() public {
+        uint256 depositAmount = 100e18;
+        vm.startPrank(alice);
+        vm.expectRevert(abi.encodeWithSelector(vUSD.CollateralNotAllowed.selector, address(dai)));
+        token.lockCollateral(address(dai), depositAmount);
+        vm.stopPrank();
+    }
+
+    function testLockCollateralTransferFails() public {
+        FailingERC20 failToken = new FailingERC20();
+
+        // Set protocol config to allow this asset
+        token.setAllowedCollateral(address(failToken), true);
+        token.setCollateralPrice(address(failToken), 1e18);
+        token.setCollateralRatio(2e18);
+
+        uint256 depositAmount = 100e18;
+
+        vm.startPrank(alice);
+        failToken.mint(alice, depositAmount);
+        failToken.approve(address(token), depositAmount);
+
+        // Expect TransferFailed custom error
+        vm.expectRevert(abi.encodeWithSelector(vUSD.TransferFailed.selector, alice, address(failToken), depositAmount));
+        token.lockCollateral(address(failToken), depositAmount);
+        vm.stopPrank();
     }
 }
