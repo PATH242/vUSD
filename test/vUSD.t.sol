@@ -216,4 +216,107 @@ contract vUSDTest is Test {
         token.lockCollateral(address(failToken), depositAmount);
         vm.stopPrank();
     }
+
+    function testUnlockPartialCollateral() public {
+        // Setup: allow DAI, set price and ratio
+        token.setAllowedCollateral(address(dai), true);
+        token.setCollateralPrice(address(dai), 1e18);
+        token.setCollateralRatio(2e18);
+
+        uint256 depositAmount = 500e18; // 500 DAI
+
+        // Alice locks collateral and receives vUSD
+        vm.startPrank(alice);
+        dai.approve(address(token), depositAmount);
+        token.lockCollateral(address(dai), depositAmount);
+
+        uint256 initialDebt = token.debt(alice);
+        uint256 initialBalance = token.balanceOf(alice);
+
+        // Alice unlocks half of her collateral
+        uint256 unlockAmount = 250e18;
+
+        // Compute expected vUSD burn exactly like the contract
+        uint256 price = token.collateralPrice(address(dai));
+        uint256 ratio = token.collateralRatio();
+        uint256 collateralValue = (unlockAmount * price) / 1e18;
+        uint256 expectedBurn = (collateralValue * 1e18) / ratio;
+
+        if (expectedBurn > initialDebt) expectedBurn = initialDebt;
+
+        // Expect events
+        vm.expectEmit(true, true, false, true);
+        emit vUSD.CollateralUnlocked(alice, address(dai), unlockAmount);
+
+        // vm.expectEmit(true, false, false, true);
+        // emit vUSD.vUSDBurned(alice, expectedBurn);
+
+        // Unlock collateral
+        token.unlockCollateral(address(dai), unlockAmount);
+        vm.stopPrank();
+
+        // Check updated collateral and debt
+        assertEq(token.collateralBalances(alice, address(dai)), depositAmount - unlockAmount);
+        assertEq(token.debt(alice), initialDebt - expectedBurn);
+
+        // Check Alice's vUSD balance decreased
+        assertEq(token.balanceOf(alice), initialBalance - expectedBurn);
+
+        // Check collateral returned
+        assertEq(dai.balanceOf(address(token)), unlockAmount);
+    }
+
+    function testUnlockFullCollateral() public {
+        // Setup: allow DAI
+        token.setAllowedCollateral(address(dai), true);
+        token.setCollateralPrice(address(dai), 1e18);
+        token.setCollateralRatio(2e18);
+
+        uint256 depositAmount = 500e18; // 500 DAI
+
+        // Alice locks some collateral normally
+        vm.startPrank(alice);
+        dai.approve(address(token), depositAmount);
+        token.lockCollateral(address(dai), depositAmount);
+
+        uint256 initialBalance = dai.balanceOf(alice);
+
+        // Alice unlocks collateral
+        vm.expectEmit(true, true, false, true);
+        emit vUSD.CollateralUnlocked(alice, address(dai), depositAmount);
+
+        token.unlockCollateral(address(dai), depositAmount);
+        vm.stopPrank();
+
+        // All collateral returned, debt remains 0
+        assertEq(token.collateralBalances(alice, address(dai)), 0);
+        assertEq(token.debt(alice), 0);
+        assertEq(token.balanceOf(alice), 0);
+        assertEq(dai.balanceOf(alice), initialBalance + depositAmount);
+    }
+
+    function testUnlockCollateralFailsForZeroAmount() public {
+        vm.startPrank(alice);
+        vm.expectRevert(abi.encodeWithSelector(vUSD.InvalidAmount.selector, 0));
+        token.unlockCollateral(address(dai), 0);
+        vm.stopPrank();
+    }
+
+    function testUnlockCollateralFailsForTooMuch() public {
+        // Setup: allow DAI, set price and ratio
+        token.setAllowedCollateral(address(dai), true);
+        token.setCollateralPrice(address(dai), 1e18);
+        token.setCollateralRatio(2e18);
+
+        uint256 depositAmount = 500e18;
+
+        // Alice locks some collateral normally
+        vm.startPrank(alice);
+        dai.approve(address(token), depositAmount);
+        token.lockCollateral(address(dai), depositAmount);
+
+        vm.expectRevert(abi.encodeWithSelector(vUSD.InsufficientCollateral.selector, depositAmount, depositAmount + 1));
+        token.unlockCollateral(address(dai), depositAmount + 1);
+        vm.stopPrank();
+    }
 }

@@ -27,6 +27,8 @@ contract vUSD is ERC20, Ownable {
     event AllowedCollateralUpdated(address indexed asset, bool oldAllowed, bool newAllowed);
     event CollateralLocked(address indexed user, address indexed asset, uint256 amount);
     event vUSDMinted(address indexed user, uint256 amount);
+    event CollateralUnlocked(address indexed user, address indexed asset, uint256 amount);
+    event vUSDBurned(address indexed user, uint256 amount);
 
     /*//////////////////////////////////////////////////////////////
                              CUSTOM ERRORS
@@ -37,6 +39,7 @@ contract vUSD is ERC20, Ownable {
     error CollateralNotAllowed(address asset);
     error InvalidAmount(uint256 attempted);
     error TransferFailed(address from, address asset, uint256 amount);
+    error InsufficientCollateral(uint256 available, uint256 requested);
 
     /*//////////////////////////////////////////////////////////////
                              CONSTRUCTOR
@@ -130,5 +133,45 @@ contract vUSD is ERC20, Ownable {
         debt[msg.sender] += maxMintable;
 
         emit vUSDMinted(msg.sender, maxMintable);
+    }
+
+    /// @notice Repay vUSD and unlock collateral
+    function unlockCollateral(address asset, uint256 collateralAmount) external {
+        if (collateralAmount == 0) revert InvalidAmount(collateralAmount);
+
+        uint256 userCollateral = collateralBalances[msg.sender][asset];
+        if (userCollateral < collateralAmount) {
+            revert InsufficientCollateral(userCollateral, collateralAmount);
+        }
+
+        uint256 vUSDPayload = 0;
+        uint256 userDebt = debt[msg.sender];
+
+        if (userDebt > 0) {
+            // Calculate how much vUSD needs to be repaid
+            uint256 price = collateralPrice[asset]; // 1e18
+            uint256 ratio = collateralRatio; // 1e18
+
+            uint256 collateralValue = (collateralAmount * price) / 1e18;
+            vUSDPayload = (collateralValue * 1e18) / ratio;
+
+            if (vUSDPayload > userDebt) {
+                vUSDPayload = userDebt; // only repay remaining debt
+            }
+
+            // Burn vUSD from user
+            _burn(msg.sender, vUSDPayload);
+            debt[msg.sender] -= vUSDPayload;
+            emit vUSDBurned(msg.sender, vUSDPayload);
+        }
+
+        // Update collateral balance
+        collateralBalances[msg.sender][asset] -= collateralAmount;
+
+        // Transfer collateral back to user
+        bool success = ERC20(asset).transfer(msg.sender, collateralAmount);
+        if (!success) revert TransferFailed(address(this), asset, collateralAmount);
+
+        emit CollateralUnlocked(msg.sender, asset, collateralAmount);
     }
 }
